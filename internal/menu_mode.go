@@ -58,7 +58,7 @@ func NewMenuMode() MenuMode {
 		listItems[i] = v
 	}
 
-	l := list.New(listItems, itemDelegate{}, 80, 7)
+	l := list.New(listItems, itemDelegate{}, 80, 8)
 	l.SetShowStatusBar(false)
 	l.SetFilteringEnabled(false)
 	l.SetShowTitle(false)

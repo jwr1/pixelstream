@@ -1,5 +1,5 @@
-// SOURCE: https://github.com/charmbracelet/bubbles/blob/d3bd075ed2b27a3b5d76bb79b5d1c928dcd780d0/filepicker/filepicker.go
-// Modified to allow custom file systems, hide disabled types, and removed symlink related code
+// SOURCE: https://github.com/charmbracelet/bubbles/blob/178590b4469b2386726cff8da7c479615a746a94/filepicker/filepicker.go
+// Modified to enable mouse clicking
 
 package filepicker
 
@@ -7,33 +7,27 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/dustin/go-humanize"
+	zone "github.com/lrstanley/bubblezone"
 )
 
-var (
-	lastID int
-	idMtx  sync.Mutex
-)
+var lastID int64
 
-// Return the next ID we should use on the Model.
 func nextID() int {
-	idMtx.Lock()
-	defer idMtx.Unlock()
-	lastID++
-	return lastID
+	return int(atomic.AddInt64(&lastID, 1))
 }
 
 // New returns a new filepicker model with default styling and key bindings.
-func New(FS fs.FS) Model {
+func New() Model {
 	return Model{
 		id:               nextID(),
 		CurrentDirectory: ".",
@@ -54,7 +48,7 @@ func New(FS fs.FS) Model {
 		maxStack:         newStack(),
 		KeyMap:           DefaultKeyMap(),
 		Styles:           DefaultStyles(),
-		FS:               FS,
+		zoneId:           zone.NewPrefix(),
 	}
 }
 
@@ -103,13 +97,17 @@ func DefaultKeyMap() KeyMap {
 
 // Styles defines the possible customizations for styles in the file picker.
 type Styles struct {
-	Cursor         lipgloss.Style
-	Directory      lipgloss.Style
-	File           lipgloss.Style
-	Permission     lipgloss.Style
-	Selected       lipgloss.Style
-	FileSize       lipgloss.Style
-	EmptyDirectory lipgloss.Style
+	DisabledCursor   lipgloss.Style
+	Cursor           lipgloss.Style
+	Symlink          lipgloss.Style
+	Directory        lipgloss.Style
+	File             lipgloss.Style
+	DisabledFile     lipgloss.Style
+	Permission       lipgloss.Style
+	Selected         lipgloss.Style
+	DisabledSelected lipgloss.Style
+	FileSize         lipgloss.Style
+	EmptyDirectory   lipgloss.Style
 }
 
 // DefaultStyles defines the default styling for the file picker.
@@ -121,12 +119,17 @@ func DefaultStyles() Styles {
 // with a given Lip Gloss renderer.
 func DefaultStylesWithRenderer(r *lipgloss.Renderer) Styles {
 	return Styles{
-		Cursor:         r.NewStyle().Foreground(lipgloss.Color("212")),
-		Directory:      r.NewStyle().Foreground(lipgloss.Color("99")),
-		File:           r.NewStyle(),
-		Selected:       r.NewStyle().Foreground(lipgloss.Color("212")).Bold(true),
-		FileSize:       r.NewStyle().Foreground(lipgloss.Color("240")).Width(fileSizeWidth).Align(lipgloss.Right),
-		EmptyDirectory: r.NewStyle().Foreground(lipgloss.Color("240")).PaddingLeft(paddingLeft).SetString("Bummer. No Files Found."),
+		DisabledCursor:   r.NewStyle().Foreground(lipgloss.Color("247")),
+		Cursor:           r.NewStyle().Foreground(lipgloss.Color("212")),
+		Symlink:          r.NewStyle().Foreground(lipgloss.Color("36")),
+		Directory:        r.NewStyle().Foreground(lipgloss.Color("99")),
+		File:             r.NewStyle(),
+		DisabledFile:     r.NewStyle().Foreground(lipgloss.Color("243")),
+		DisabledSelected: r.NewStyle().Foreground(lipgloss.Color("247")),
+		Permission:       r.NewStyle().Foreground(lipgloss.Color("244")),
+		Selected:         r.NewStyle().Foreground(lipgloss.Color("212")).Bold(true),
+		FileSize:         r.NewStyle().Foreground(lipgloss.Color("240")).Width(fileSizeWidth).Align(lipgloss.Right),
+		EmptyDirectory:   r.NewStyle().Foreground(lipgloss.Color("240")).PaddingLeft(paddingLeft).SetString("Bummer. No Files Found."),
 	}
 }
 
@@ -167,7 +170,7 @@ type Model struct {
 	Cursor string
 	Styles Styles
 
-	FS fs.FS
+	zoneId string
 }
 
 type stack struct {
@@ -205,7 +208,7 @@ func (m *Model) popView() (int, int, int) {
 
 func (m Model) readDir(path string, showHidden bool) tea.Cmd {
 	return func() tea.Msg {
-		dirEntries, err := fs.ReadDir(m.FS, path)
+		dirEntries, err := os.ReadDir(path)
 		if err != nil {
 			return errorMsg{err}
 		}
@@ -245,12 +248,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if msg.id != m.id {
 			break
 		}
-		m.files = []fs.DirEntry{}
-		for _, entry := range msg.entries {
-			if entry.IsDir() || m.canSelect(entry.Name()) {
-				m.files = append(m.files, entry)
-			}
-		}
+		m.files = msg.entries
 		m.max = max(m.max, m.Height-1)
 	case tea.WindowSizeMsg:
 		if m.AutoHeight {
@@ -310,7 +308,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.max = m.min + m.Height
 			}
 		case key.Matches(msg, m.KeyMap.Back):
-			m.CurrentDirectory = path.Dir(m.CurrentDirectory)
+			m.CurrentDirectory = filepath.Dir(m.CurrentDirectory)
 			if m.selectedStack.Length() > 0 {
 				m.selected, m.min, m.max = m.popView()
 			} else {
@@ -325,25 +323,48 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			}
 
 			f := m.files[m.selected]
-			isDir := f.IsDir()
+			return m.open(f, key.Matches(msg, m.KeyMap.Select))
+		}
 
-			if (!isDir && m.FileAllowed) || (isDir && m.DirAllowed) {
-				if key.Matches(msg, m.KeyMap.Select) {
-					// Select the current path as the selection
-					m.Path = path.Join(m.CurrentDirectory, f.Name())
-				}
+	case tea.MouseMsg:
+		if len(m.files) == 0 {
+			break
+		}
+
+		switch msg.Button {
+		case tea.MouseButtonWheelDown:
+			m.selected++
+			if m.selected >= len(m.files) {
+				m.selected = len(m.files) - 1
+			}
+			if m.selected > m.max {
+				m.min++
+				m.max++
+			}
+		case tea.MouseButtonWheelUp:
+			m.selected--
+			if m.selected < 0 {
+				m.selected = 0
+			}
+			if m.selected < m.min {
+				m.min--
+				m.max--
 			}
 
-			if !isDir {
+		case tea.MouseButtonLeft:
+			if msg.Action != tea.MouseActionRelease {
 				break
 			}
 
-			m.CurrentDirectory = path.Join(m.CurrentDirectory, f.Name())
-			m.pushView(m.selected, m.min, m.max)
-			m.selected = 0
-			m.min = 0
-			m.max = m.Height - 1
-			return m, m.readDir(m.CurrentDirectory, m.ShowHidden)
+			for i, f := range m.files {
+				if i < m.min || i > m.max {
+					continue
+				}
+
+				if zone.Get(m.zoneId + string(i)).InBounds(msg) {
+					return m.open(f, true)
+				}
+			}
 		}
 	}
 	return m, nil
@@ -354,6 +375,8 @@ func (m Model) View() string {
 	if len(m.files) == 0 {
 		return m.Styles.EmptyDirectory.Height(m.Height).MaxHeight(m.Height).String()
 	}
+
+	// Outer string builder
 	var s strings.Builder
 
 	for i, f := range m.files {
@@ -361,9 +384,20 @@ func (m Model) View() string {
 			continue
 		}
 
+		// Inner string builder
+		var is strings.Builder
+
+		var symlinkPath string
 		info, _ := f.Info()
-		size := strings.Replace(humanize.Bytes(uint64(info.Size())), " ", "", 1)
+		isSymlink := info.Mode()&os.ModeSymlink != 0
+		size := strings.Replace(humanize.Bytes(uint64(info.Size())), " ", "", 1) //nolint:gosec
 		name := f.Name()
+
+		if isSymlink {
+			symlinkPath, _ = filepath.EvalSymlinks(filepath.Join(m.CurrentDirectory, name))
+		}
+
+		disabled := !m.canSelect(name) && !f.IsDir()
 
 		if m.selected == i {
 			selected := ""
@@ -374,25 +408,39 @@ func (m Model) View() string {
 				selected += fmt.Sprintf("%"+strconv.Itoa(m.Styles.FileSize.GetWidth())+"s", size)
 			}
 			selected += " " + name
-			s.WriteString(m.Styles.Cursor.Render(m.Cursor) + m.Styles.Selected.Render(selected))
-			s.WriteRune('\n')
-			continue
+			if isSymlink {
+				selected += " → " + symlinkPath
+			}
+			if disabled {
+				is.WriteString(m.Styles.DisabledSelected.Render(m.Cursor) + m.Styles.DisabledSelected.Render(selected))
+			} else {
+				is.WriteString(m.Styles.Cursor.Render(m.Cursor) + m.Styles.Selected.Render(selected))
+			}
+		} else {
+			style := m.Styles.File
+			if f.IsDir() {
+				style = m.Styles.Directory
+			} else if isSymlink {
+				style = m.Styles.Symlink
+			} else if disabled {
+				style = m.Styles.DisabledFile
+			}
+
+			fileName := style.Render(name)
+			is.WriteString(m.Styles.Cursor.Render(" "))
+			if isSymlink {
+				fileName += " → " + symlinkPath
+			}
+			if m.ShowPermissions {
+				is.WriteString(" " + m.Styles.Permission.Render(info.Mode().String()))
+			}
+			if m.ShowSize {
+				is.WriteString(m.Styles.FileSize.Render(size))
+			}
+			is.WriteString(" " + fileName)
 		}
 
-		style := m.Styles.File
-		if f.IsDir() {
-			style = m.Styles.Directory
-		}
-
-		fileName := style.Render(name)
-		s.WriteString(m.Styles.Cursor.Render(" "))
-		if m.ShowPermissions {
-			s.WriteString(" " + m.Styles.Permission.Render(info.Mode().String()))
-		}
-		if m.ShowSize {
-			s.WriteString(m.Styles.FileSize.Render(size))
-		}
-		s.WriteString(" " + fileName)
+		s.WriteString(zone.Mark(m.zoneId+string(i), is.String()))
 		s.WriteRune('\n')
 	}
 
@@ -412,31 +460,79 @@ func (m Model) DidSelectFile(msg tea.Msg) (bool, string) {
 	return false, ""
 }
 
+// DidSelectDisabledFile returns whether a user tried to select a disabled file
+// (on this msg). This is necessary only if you would like to warn the user that
+// they tried to select a disabled file.
+func (m Model) DidSelectDisabledFile(msg tea.Msg) (bool, string) {
+	didSelect, path := m.didSelectFile(msg)
+	if didSelect && !m.canSelect(path) {
+		return true, path
+	}
+	return false, ""
+}
+
 func (m Model) didSelectFile(msg tea.Msg) (bool, string) {
 	if len(m.files) == 0 {
 		return false, ""
 	}
+
+	found := false
+	var file fs.DirEntry
+
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		// If the msg does not match the Select keymap then this could not have been a selection.
 		if !key.Matches(msg, m.KeyMap.Select) {
-			return false, ""
+			break
 		}
 
-		// The key press was a selection, let's confirm whether the current file could
-		// be selected or used for navigating deeper into the stack.
-		f := m.files[m.selected]
-		isDir := f.IsDir()
+		found = true
+		file = m.files[m.selected]
 
-		if (!isDir && m.FileAllowed) || (isDir && m.DirAllowed) && m.Path != "" {
-			return true, m.Path
+	case tea.MouseMsg:
+		if len(m.files) == 0 || msg.Action != tea.MouseActionRelease || msg.Button != tea.MouseButtonLeft {
+			break
 		}
 
-		// If the msg was not a KeyMsg, then the file could not have been selected this iteration.
-		// Only a KeyMsg can select a file.
-	default:
+		for i, f := range m.files {
+			if i < m.min || i > m.max {
+				continue
+			}
+
+			if zone.Get(m.zoneId + string(i)).InBounds(msg) {
+				found = true
+				file = f
+				break
+			}
+		}
+	}
+
+	if !found {
 		return false, ""
 	}
+
+	info, err := file.Info()
+	if err != nil {
+		return false, ""
+	}
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+	isDir := file.IsDir()
+
+	if isSymlink {
+		symlinkPath, _ := filepath.EvalSymlinks(filepath.Join(m.CurrentDirectory, file.Name()))
+		info, err := os.Stat(symlinkPath)
+		if err != nil {
+			return false, ""
+		}
+		if info.IsDir() {
+			isDir = true
+		}
+	}
+
+	if (!isDir && m.FileAllowed) || (isDir && m.DirAllowed) && m.Path != "" {
+		return true, m.Path
+	}
+
 	return false, ""
 }
 
@@ -451,6 +547,44 @@ func (m Model) canSelect(file string) bool {
 		}
 	}
 	return false
+}
+
+func (m Model) open(f fs.DirEntry, isSelect bool) (Model, tea.Cmd) {
+	info, err := f.Info()
+	if err != nil {
+		return m, nil
+	}
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+	isDir := f.IsDir()
+
+	if isSymlink {
+		symlinkPath, _ := filepath.EvalSymlinks(filepath.Join(m.CurrentDirectory, f.Name()))
+		info, err := os.Stat(symlinkPath)
+		if err != nil {
+			return m, nil
+		}
+		if info.IsDir() {
+			isDir = true
+		}
+	}
+
+	if (!isDir && m.FileAllowed) || (isDir && m.DirAllowed) {
+		if isSelect {
+			// Select the current path as the selection
+			m.Path = filepath.Join(m.CurrentDirectory, f.Name())
+		}
+	}
+
+	if !isDir {
+		return m, nil
+	}
+
+	m.CurrentDirectory = filepath.Join(m.CurrentDirectory, f.Name())
+	m.pushView(m.selected, m.min, m.max)
+	m.selected = 0
+	m.min = 0
+	m.max = m.Height - 1
+	return m, m.readDir(m.CurrentDirectory, m.ShowHidden)
 }
 
 func max(a, b int) int {

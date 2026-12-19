@@ -1,9 +1,7 @@
 package internal
 
 import (
-	"errors"
-	"io/fs"
-	"pixelstream/charmbracelet/bubbles/stopwatch"
+	"pixelstream/internal/av"
 	"strings"
 	"time"
 
@@ -13,52 +11,55 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	zone "github.com/lrstanley/bubblezone"
 )
 
-type playModeState int
-
-const (
-	playModeLoading playModeState = iota
-	playModeConverting
-	playModeError
-	playModeReady
-)
+var buttonStyle = lipgloss.NewStyle().
+	Foreground(lipgloss.Color("#FFF7DB")).
+	Background(lipgloss.Color("#F25D94")).
+	Padding(0, 3).
+	MarginTop(1).
+	MarginRight(2)
 
 type PlayMode struct {
-	state         playModeState
-	stateMessage  string
-	spinner       spinner.Model
-	file          FileLocation
-	pixelstream   *PixelStream
+	width  int
+	height int
+
+	input         string
 	frame         *Frame
-	stopwatch     stopwatch.Model
 	keymap        PlayModeKeymap
 	help          help.Model
 	progress      progress.Model
+	readFrameLock *CmdLock
 	sendFrameLock *CmdLock
+	media         *av.Media
+	err           error
+
+	playing bool
+
+	isSeeking *bool
+	seekValue *time.Duration
+
+	// Solely used for synchronizing media frames with system clock
+	startTimeSync *time.Time
 }
 
 type PlayModeKeymap struct {
 	start         key.Binding
 	stop          key.Binding
-	reset         key.Binding
 	quit          key.Binding
 	skipBackwards key.Binding
 	skipForwards  key.Binding
 }
 
-const defaultFrameRate = 16
-
-func NewPlayMode(file FileLocation) PlayMode {
+func NewPlayMode(input string) PlayMode {
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
 
 	m := PlayMode{
-		state:   playModeLoading,
-		spinner: s,
-		file:    file,
-		frame:   &Frame{},
+		input: input,
+		frame: &Frame{},
 		keymap: PlayModeKeymap{
 			start: key.NewBinding(
 				key.WithKeys(" ", "k"),
@@ -67,10 +68,6 @@ func NewPlayMode(file FileLocation) PlayMode {
 			stop: key.NewBinding(
 				key.WithKeys(" ", "k"),
 				key.WithHelp("space/k", "stop"),
-			),
-			reset: key.NewBinding(
-				key.WithKeys("r"),
-				key.WithHelp("r", "reset"),
 			),
 			quit: key.NewBinding(
 				key.WithKeys("ctrl+c", "q"),
@@ -87,7 +84,13 @@ func NewPlayMode(file FileLocation) PlayMode {
 		},
 		help:          help.New(),
 		progress:      progress.New(progress.WithoutPercentage(), progress.WithWidth(46), progress.WithScaledGradient("#FF7CCB", "#FDFF8C")),
+		readFrameLock: &CmdLock{},
 		sendFrameLock: &CmdLock{},
+
+		playing:       true,
+		isSeeking:     new(bool),
+		seekValue:     new(time.Duration),
+		startTimeSync: new(time.Time),
 	}
 
 	m.keymap.start.SetEnabled(false)
@@ -96,208 +99,266 @@ func NewPlayMode(file FileLocation) PlayMode {
 }
 
 func (m PlayMode) Init() tea.Cmd {
-	return m.LoadFile()
+	return m.openMedia
 }
 
 func (m PlayMode) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
-			return m, tea.Quit
+			return m, tea.Sequence(m.closeMedia, tea.Quit)
 
 		case "q":
-			return NewMenuMode(), nil
+			return NewMenuMode(), m.closeMedia
 		}
 
 		switch {
-		case key.Matches(msg, m.keymap.reset):
-			return m, m.stopwatch.Reset()
 		case key.Matches(msg, m.keymap.start, m.keymap.stop):
-			return m, m.stopwatch.Toggle()
+			m.playing = !m.playing
+
+			m.keymap.stop.SetEnabled(m.playing)
+			m.keymap.start.SetEnabled(!m.playing)
+
+			if m.playing {
+				m.resyncMedia()
+				return m, m.readFrameLock.TryLock(m.readFrame)
+			} else {
+				return m, nil
+			}
+
 		case key.Matches(msg, m.keymap.skipBackwards):
-			return m, m.stopwatch.Set(m.stopwatch.Elapsed() - time.Second*5)
+			m.seekAdd(-10 * time.Second)
+			return m, m.readFrameLock.TryLock(m.readFrame)
+
 		case key.Matches(msg, m.keymap.skipForwards):
-			return m, m.stopwatch.Set(m.stopwatch.Elapsed() + time.Second*5)
+			m.seekAdd(+10 * time.Second)
+			return m, m.readFrameLock.TryLock(m.readFrame)
 		}
 
-	case playModeStateMsg:
-		m.state = msg.state
-		switch msg.state {
-		case playModeLoading:
-			return m, nil
-		case playModeConverting:
-			return m, m.GenerateFile()
-		case playModeError:
-			return m, nil
-		case playModeReady:
-			m.pixelstream = msg.pixelstream
-			m.stopwatch = stopwatch.NewWithInterval(time.Second / time.Duration(m.pixelstream.FrameRate))
-			m.stopwatch.Max = m.pixelstream.GetTotalDuration()
-			return m, m.stopwatch.Init()
+	case openMediaMsg:
+		m.media = msg.media
+
+		m.resyncMedia()
+		return m, m.readFrameLock.TryLock(m.readFrame)
+
+	case readFrameMsg:
+		if msg.frame != nil {
+			m.frame = msg.frame
+
+			if m.media.IsEOF() {
+				m.playing = false
+				m.keymap.stop.SetEnabled(m.playing)
+				m.keymap.start.SetEnabled(!m.playing)
+			}
 		}
 
-	case stopwatch.StartStopMsg:
-		m.keymap.stop.SetEnabled(!m.stopwatch.Running())
-		m.keymap.start.SetEnabled(m.stopwatch.Running())
-	case stopwatch.TickMsg:
-		m.frame = m.pixelstream.GetFrame(m.stopwatch.Elapsed())
+		if msg.err != nil {
+			m.err = msg.err
+		}
 
-		cmd = m.sendFrameLock.TryLock(func() tea.Msg {
-			m.frame.SendFrame(Host + "/api/notify")
-			return nil
-		})
+		if m.playing {
+			return m, tea.Batch(m.readFrameLock.TryLock(m.readFrame), m.sendFrameLock.TryLock(func() tea.Msg {
+				m.frame.SendFrame(Host + "/api/cmd/notify")
+				return nil
+			}))
+		} else {
+			return m, nil
+		}
+
+	case tea.MouseMsg:
+		if msg.Button != tea.MouseButtonLeft {
+			return m, nil
+		}
+
+		if zone.Get("progress").InBounds(msg) {
+			xPos, _ := zone.Get("progress").Pos(msg)
+			width := zone.Get("progress").EndX - zone.Get("progress").StartX
+
+			seek := time.Duration(float64(m.media.Duration()) * (float64(xPos) / float64(width)))
+			m.seekSet(seek)
+
+			return m, m.readFrameLock.TryLock(m.readFrame)
+		}
+
+		if msg.Action != tea.MouseActionRelease {
+			return m, nil
+		}
+
+		if zone.Get("play").InBounds(msg) {
+			m.playing = !m.playing
+
+			m.keymap.stop.SetEnabled(m.playing)
+			m.keymap.start.SetEnabled(!m.playing)
+
+			if m.playing {
+				m.resyncMedia()
+				return m, m.readFrameLock.TryLock(m.readFrame)
+			} else {
+				return m, nil
+			}
+		}
+
+		return m, nil
+
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+
+		return m, nil
 	}
 
-	var spinnerCmd tea.Cmd
-	if m.state == playModeLoading || m.state == playModeConverting {
-		m.spinner, spinnerCmd = m.spinner.Update(msg)
-	}
-
-	var stopwatchCmd tea.Cmd
-	m.stopwatch, stopwatchCmd = m.stopwatch.Update(msg)
-
-	return m, tea.Batch(cmd, spinnerCmd, stopwatchCmd)
+	return m, nil
 }
 
 func (m PlayMode) View() string {
+	if m.width == 0 || m.height == 0 {
+		return ""
+	}
+
 	var s strings.Builder
 
-	switch m.state {
-	case playModeLoading:
-		s.WriteString(m.spinner.View())
-		s.WriteString("Loading file: ")
-		s.WriteString(m.file.Path)
+	if m.err != nil {
+		s.WriteString(m.err.Error())
 		s.WriteRune('\n')
-	case playModeConverting:
-		s.WriteString(m.spinner.View())
-		s.WriteString("Converting file to .pxlstrm format...\n")
-	case playModeError:
-		s.WriteString("Error processing file: ")
-		s.WriteString(m.file.Path)
-		s.WriteRune('\n')
-	case playModeReady:
+	}
+
+	if m.media != nil {
 		s.WriteString(m.frame.View())
 		s.WriteRune('\n')
 
-		s.WriteString(FmtDuration(m.stopwatch.Elapsed()))
+		var elapsed time.Duration
+		if *m.isSeeking {
+			elapsed = *m.seekValue
+		} else {
+			elapsed = m.media.Elapsed()
+		}
+
+		s.WriteString(FmtDuration(elapsed))
 		s.WriteRune(' ')
-		s.WriteString(m.progress.ViewAs(float64(m.stopwatch.Elapsed()) / float64(m.stopwatch.Max)))
+		m.progress.Width = m.width - 18
+		s.WriteString(zone.Mark("progress", m.progress.ViewAs(float64(elapsed)/float64(m.media.Duration()))))
 		s.WriteRune(' ')
-		s.WriteString(FmtDuration(m.stopwatch.Max))
+		s.WriteString(FmtDuration(m.media.Duration()))
 
 		s.WriteRune('\n')
-	}
 
-	if m.stateMessage != "" {
-		s.WriteString(m.stateMessage)
-		s.WriteRune('\n')
-	}
+		if m.playing {
+			s.WriteString(zone.Mark("play", buttonStyle.Render("⏸ Pause")))
+		} else {
+			s.WriteString(zone.Mark("play", buttonStyle.Render("⏵ Play ")))
+		}
 
-	if m.state == playModeReady {
 		s.WriteString(m.helpView())
-	} else {
-		s.WriteString(m.helpViewQuitOnly())
+
+		// s.WriteString(fmt.Sprintln("EOF:", m.media.IsEOF()))
 	}
 
-	return s.String()
-}
-
-func (m PlayMode) helpViewQuitOnly() string {
-	return "\n" + m.help.ShortHelpView([]key.Binding{
-		m.keymap.quit,
-	})
+	return zone.Scan(s.String())
 }
 
 func (m PlayMode) helpView() string {
 	return "\n" + m.help.ShortHelpView([]key.Binding{
 		m.keymap.start,
 		m.keymap.stop,
-		m.keymap.reset,
 		m.keymap.quit,
 		m.keymap.skipBackwards,
 		m.keymap.skipForwards,
 	})
 }
 
-type playModeStateMsg struct {
-	state        playModeState
-	stateMessage string
-	pixelstream  *PixelStream
+type openMediaMsg struct {
+	media *av.Media
+	err   error
 }
 
-func (m PlayMode) LoadFile() tea.Cmd {
-	return tea.Sequence(
-		m.spinner.Tick,
-		func() tea.Msg {
-			return playModeStateMsg{
-				state: playModeLoading,
-			}
-		},
-		func() tea.Msg {
-			var pixelstream *PixelStream
-			var err error
-			if strings.HasSuffix(m.file.Path, pixelstreamFileExt) {
-				pixelstream, err = LoadFile(m.file)
-				if err != nil {
-					return playModeStateMsg{
-						state:        playModeError,
-						stateMessage: err.Error(),
-					}
-				}
-			} else if _, err := fs.Stat(m.file.System, m.file.Path+pixelstreamFileExt); !errors.Is(err, fs.ErrNotExist) {
-				pixelstream, err = LoadFile(FileLocation{
-					System: m.file.System,
-					Path:   m.file.Path + pixelstreamFileExt,
-				})
-				if err != nil {
-					return playModeStateMsg{
-						state:        playModeError,
-						stateMessage: err.Error(),
-					}
-				}
-			} else {
-				return playModeStateMsg{
-					state: playModeConverting,
-				}
-			}
-
-			return playModeStateMsg{
-				state:       playModeReady,
-				pixelstream: pixelstream,
-			}
-		},
-	)
+type readFrameMsg struct {
+	frame *Frame
+	err   error
 }
 
-func (m PlayMode) GenerateFile() tea.Cmd {
-	return func() tea.Msg {
-		var pixelstream *PixelStream
-		var err error
-		pixelstream, err = GeneratePixelStream(m.file, defaultFrameRate)
-		if err != nil {
-			return playModeStateMsg{
-				state:        playModeError,
-				stateMessage: err.Error(),
+func (m PlayMode) openMedia() tea.Msg {
+	media, err := av.Open(m.input, frameWidth, frameHeight)
+
+	return openMediaMsg{media, err}
+}
+
+func (m PlayMode) closeMedia() tea.Msg {
+	m.media.Close()
+
+	return nil
+}
+
+func (m *PlayMode) readFrame() tea.Msg {
+	if *m.isSeeking {
+		for {
+			seekValue := *m.seekValue
+			if err := m.media.Seek(seekValue); err != nil {
+				m.err = err
+			}
+			// Continue seeking if the seek value has changed.
+			if seekValue == *m.seekValue {
+				break
 			}
 		}
 
-		err = pixelstream.SaveFile(FileLocation{
-			System: m.file.System,
-			Path:   m.file.Path + pixelstreamFileExt,
-		})
+		*m.isSeeking = false
+		m.resyncMedia()
+	} else {
+		err := m.media.DecodeFrame()
 		if err != nil {
-			return playModeStateMsg{
-				state:        playModeError,
-				stateMessage: err.Error(),
-			}
+			return readFrameMsg{nil, err}
 		}
+	}
 
-		return playModeStateMsg{
-			state:       playModeReady,
-			pixelstream: pixelstream,
-		}
+	image, err := m.media.ScaleAndOutputImage()
+	if err != nil {
+		return readFrameMsg{nil, err}
+	}
+
+	timeDiff := m.media.Elapsed() - time.Since(*m.startTimeSync)
+	if timeDiff > 0 {
+		time.Sleep(timeDiff)
+	}
+
+	for j := 0; j < len(image.Pix); j += 4 {
+		m.frame[j/4] = [3]uint8{image.Pix[j], image.Pix[j+1], image.Pix[j+2]}
+	}
+
+	return readFrameMsg{m.frame, nil}
+}
+
+func (m *PlayMode) resyncMedia() {
+	*m.startTimeSync = time.Now().Add(-m.media.Elapsed())
+}
+
+func (m *PlayMode) seekAdd(d time.Duration) {
+	if !*m.isSeeking {
+		*m.isSeeking = true
+		*m.seekValue = m.media.Elapsed()
+	}
+
+	*m.seekValue += d
+
+	if *m.seekValue < 0 {
+		*m.seekValue = 0
+	}
+	if *m.seekValue > m.media.Duration() {
+		*m.seekValue = m.media.Duration()
+	}
+}
+
+func (m *PlayMode) seekSet(d time.Duration) {
+	if !*m.isSeeking {
+		*m.isSeeking = true
+	}
+
+	*m.seekValue = d
+
+	if *m.seekValue < 0 {
+		*m.seekValue = 0
+	}
+	if *m.seekValue > m.media.Duration() {
+		*m.seekValue = m.media.Duration()
 	}
 }
