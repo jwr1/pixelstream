@@ -24,7 +24,7 @@ func (ps *PixelStream) GetFrame(d time.Duration) *Frame {
 }
 
 func (ps *PixelStream) Stream(host string) {
-	notifyUrl := host + "/api/cmd/notify"
+	notifyUrl := host + "/api/v1/notifications"
 
 	currentFrame := 0
 

@@ -1,6 +1,6 @@
 # pixelstream
 
-Stream videos to your [awtrix](https://github.com/Blueforcer/awtrix3) clock with ease.
+Stream videos to your [awtrix](https://github.com/Blueforcer/awtrix-ng/) clock with ease.
 
 ## Usage
 

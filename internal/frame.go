@@ -1,30 +1,30 @@
 package internal
 
 import (
+	"encoding/base64"
 	"fmt"
 	"image/color"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/muesli/termenv"
 )
 
-const frameWidth = 32
-const frameHeight = 8
-const frameArea = frameWidth * frameHeight
-
-type Frame [frameArea][3]uint8
+type Frame struct {
+	width  int
+	height int
+	data   [][3]uint8
+}
 
 func (f *Frame) SendFrame(url string) error {
-	colorVal := make([]string, frameArea)
+	byteSlice := unsafe.Slice((*byte)(unsafe.Pointer(&f.data[0][0])), len(f.data)*3)
 
-	for i, pixel := range f {
-		colorVal[i] = fmt.Sprint((uint32(pixel[0]) << 16) | (uint32(pixel[1]) << 8) | (uint32(pixel[2]) << 0))
-	}
+	b64String := base64.StdEncoding.EncodeToString(byteSlice)
 
-	jsonVal := fmt.Sprintf("{\"stack\":false,\"draw\":[{\"db\":[0,0,32,8,[%s]]}]}", strings.Join(colorVal, ","))
+	jsonVal := fmt.Sprintf("{\"stack\":false,\"draw\":[[\"bitmap\",0,0,32,8,\"%s\"]]}", b64String)
 
 	_, err := http.Post(url, "application/json", strings.NewReader(jsonVal))
 	if err != nil {
@@ -51,7 +51,7 @@ func (f *Frame) ReceiveFrame(url string) error {
 			return err
 		}
 
-		f[index] = [3]uint8{uint8((num & 0xFF0000) >> 16), uint8((num & 0x00FF00) >> 8), uint8((num & 0x0000FF) >> 0)}
+		f.data[index] = [3]uint8{uint8((num & 0xFF0000) >> 16), uint8((num & 0x00FF00) >> 8), uint8((num & 0x0000FF) >> 0)}
 	}
 
 	return nil
@@ -60,11 +60,11 @@ func (f *Frame) ReceiveFrame(url string) error {
 func (f *Frame) View() string {
 	var s strings.Builder
 
-	for i := 0; i < frameHeight; i++ {
-		for j := 0; j < frameWidth; j++ {
+	for i := 0; i < f.height; i++ {
+		for j := 0; j < f.width; j++ {
 			s.WriteString(termenv.
 				String("██").
-				Foreground(termenv.ColorProfile().FromColor(color.RGBA{f[i*frameWidth+j][0], f[i*frameWidth+j][1], f[i*frameWidth+j][2], 255})).
+				Foreground(termenv.ColorProfile().FromColor(color.RGBA{f.data[i*f.width+j][0], f.data[i*f.width+j][1], f.data[i*f.width+j][2], 255})).
 				String(),
 			)
 		}

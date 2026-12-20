@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"pixelstream/internal/av"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type PlayMode struct {
 
 	input         string
 	frame         *Frame
+	fps           int
 	keymap        PlayModeKeymap
 	help          help.Model
 	progress      progress.Model
@@ -59,7 +61,11 @@ func NewPlayMode(input string) PlayMode {
 
 	m := PlayMode{
 		input: input,
-		frame: &Frame{},
+		frame: &Frame{
+			width:  32,
+			height: 8,
+			data:   make([][3]uint8, 32*8),
+		},
 		keymap: PlayModeKeymap{
 			start: key.NewBinding(
 				key.WithKeys(" ", "k"),
@@ -142,6 +148,11 @@ func (m PlayMode) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resyncMedia()
 		return m, m.readFrameLock.TryLock(m.readFrame)
 
+	case fpsMsg:
+		m.fps = msg.FPS
+
+		return m, nil
+
 	case readFrameMsg:
 		if msg.frame != nil {
 			m.frame = msg.frame
@@ -159,8 +170,12 @@ func (m PlayMode) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if m.playing {
 			return m, tea.Batch(m.readFrameLock.TryLock(m.readFrame), m.sendFrameLock.TryLock(func() tea.Msg {
-				m.frame.SendFrame(Host + "/api/cmd/notify")
-				return nil
+				start := time.Now()
+				m.frame.SendFrame(Host + "/api/v1/notifications")
+				elapsed := time.Since(start)
+				return fpsMsg{
+					FPS: 1000 / int(elapsed.Milliseconds()),
+				}
 			}))
 		} else {
 			return m, nil
@@ -243,6 +258,8 @@ func (m PlayMode) View() string {
 
 		s.WriteRune('\n')
 
+		fmt.Fprint(&s, m.fps, " FPS ")
+
 		if m.playing {
 			s.WriteString(zone.Mark("play", buttonStyle.Render("⏸ Pause")))
 		} else {
@@ -277,8 +294,12 @@ type readFrameMsg struct {
 	err   error
 }
 
+type fpsMsg struct {
+	FPS int
+}
+
 func (m PlayMode) openMedia() tea.Msg {
-	media, err := av.Open(m.input, frameWidth, frameHeight)
+	media, err := av.Open(m.input, m.frame.width, m.frame.height)
 
 	return openMediaMsg{media, err}
 }
@@ -322,7 +343,7 @@ func (m *PlayMode) readFrame() tea.Msg {
 	}
 
 	for j := 0; j < len(image.Pix); j += 4 {
-		m.frame[j/4] = [3]uint8{image.Pix[j], image.Pix[j+1], image.Pix[j+2]}
+		m.frame.data[j/4] = [3]uint8{image.Pix[j], image.Pix[j+1], image.Pix[j+2]}
 	}
 
 	return readFrameMsg{m.frame, nil}
