@@ -200,7 +200,7 @@ func (m *Media) Seek(newTime time.Duration) error {
 
 	// If seeking backwards, consume frames till the decoder has finally moved to slightly before the target time.
 	if newTime < m.elapsed {
-		for i := 0; m.elapsed > newTime; i++ {
+		for m.elapsed > newTime {
 			if err := m.DecodeFrame(); err != nil {
 				return fmt.Errorf("seeking frame failed (consume frame): %w", err)
 			}
@@ -208,7 +208,7 @@ func (m *Media) Seek(newTime time.Duration) error {
 	}
 
 	// Consume frames till the decoder has caught up with the target time.
-	for i := 0; m.elapsed < newTime; i++ {
+	for m.elapsed < newTime {
 		if err := m.DecodeFrame(); err != nil {
 			return fmt.Errorf("seeking frame failed (consume frame): %w", err)
 		}

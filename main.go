@@ -26,7 +26,11 @@ func main() {
 		*input = string(inputBytes)
 	}
 
-	internal.Host = *host
+	var err error
+	internal.Host, err = internal.NormalizeHost(*host)
+	if err != nil {
+		panic(err)
+	}
 
 	homeDirPath, err := os.UserHomeDir()
 	if err != nil {
@@ -37,7 +41,6 @@ func main() {
 	defer zone.Close()
 
 	menuItems := []internal.MenuItem{
-		{Label: "View Screen", Mode: internal.NewViewMode()},
 		{Label: "Play Video", Mode: internal.NewOpenFileMode(homeDirPath)},
 	}
 

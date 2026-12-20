@@ -15,6 +15,8 @@ import (
 	zone "github.com/lrstanley/bubblezone"
 )
 
+var Host string
+
 var buttonStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.Color("#FFF7DB")).
 	Background(lipgloss.Color("#F25D94")).
@@ -55,6 +57,11 @@ type PlayModeKeymap struct {
 }
 
 func NewPlayMode(input string) PlayMode {
+	screenSize, err := DetectScreenSize(Host)
+	if err != nil {
+		panic(err)
+	}
+
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
@@ -62,9 +69,9 @@ func NewPlayMode(input string) PlayMode {
 	m := PlayMode{
 		input: input,
 		frame: &Frame{
-			width:  32,
-			height: 8,
-			data:   make([][3]uint8, 32*8),
+			width:  screenSize.Width,
+			height: screenSize.Height,
+			data:   make([][3]uint8, screenSize.Width*screenSize.Height),
 		},
 		keymap: PlayModeKeymap{
 			start: key.NewBinding(
